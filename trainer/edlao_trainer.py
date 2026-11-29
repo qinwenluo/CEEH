@@ -61,6 +61,8 @@ from verl.utils.metric import (
     reduce_metrics,
 )
 
+from .question_accuracy import compute_question_accuracy
+
 
 def _to_tensor(x) -> torch.Tensor:
     if isinstance(x, torch.Tensor):
@@ -330,6 +332,10 @@ class EDLAORayPPOTrainer(RayPPOTrainer):
                         [str(uuid.uuid4()) for _ in range(len(batch.batch))],
                         dtype=object,
                     )
+                    # The rollout path can pop "index". Keep the history key on the training batch.
+                    batch.non_tensor_batch["ceeh_question_id"] = np.asarray(
+                        batch_dict["index"], dtype=np.int64
+                    )
                     # repeat to align with repeated responses in rollout
                     batch = batch.repeat(
                         repeat_times=self.config.actor_rollout_ref.rollout.n,
@@ -440,36 +446,24 @@ class EDLAORayPPOTrainer(RayPPOTrainer):
                                 future_reward
                             )
 
-                        acc_single = (reward_tensor.sum(dim=-1) == 1).float()
+                        row_question_ids = batch.non_tensor_batch["ceeh_question_id"]
+                        question_ids, acc_per_prompt, row_to_question = compute_question_accuracy(
+                            row_question_ids, reward_tensor
+                        )
+                        current_acc = acc_per_prompt[row_to_question]
 
-                        acc_single = acc_single.view(-1, self.config.actor_rollout_ref.rollout.n)
+                        difficulties = (acc_per_prompt <= self.acc_records.mean()).to(reward_tensor.dtype)
+                        batch.batch["difficulties"] = difficulties[row_to_question].unsqueeze(1)
 
-                        acc_per_prompt = acc_single.mean(dim=-1)
-
-                        difficulties = (acc_per_prompt <= self.acc_records.mean()).to(dtype=reward_tensor.dtype).unsqueeze(1)
-                        
                         ratio = (difficulties == 1).float().mean()
 
                         metrics['training/difficulty_ratio'] = ratio.detach().item()
                         metrics['training/total_acc_mean'] = self.acc_records.mean().item()
                         metrics['training/total_acc_std'] = self.acc_records.std().item()
 
-                        index_list = [
-                            item
-                            for item in batch_dict["index"]
-                            for _ in range(self.config.actor_rollout_ref.rollout.n)
-                        ]
-
-                        batch.batch["difficulties"] = difficulties.repeat_interleave(
-                            self.config.actor_rollout_ref.rollout.n, dim=0
-                        )
-                        current_acc = acc_per_prompt.repeat_interleave(
-                            self.config.actor_rollout_ref.rollout.n, dim=0
-                        )
-
                         if self.use_length_reward:
                             length_reward_tensor, length_reward_log, length_reward_nums = self.compute_length_reward(
-                                index_list, reward_tensor, batch, current_acc
+                                row_question_ids, reward_tensor, batch, current_acc
                             )
                             length_reward_metrics = {
                                 "perf/length_reward_mean": length_reward_tensor.mean().item(),
@@ -486,8 +480,7 @@ class EDLAORayPPOTrainer(RayPPOTrainer):
 
                         batch.batch["token_level_scores"] = reward_tensor
 
-                        for i, idx in enumerate(batch_dict["index"]):
-                            new = acc_per_prompt[i]
+                        for idx, new in zip(question_ids.tolist(), acc_per_prompt.cpu()):
                             if self.acc_records[idx] <= 0:
                                 self.acc_records[idx] = new
                             else:
